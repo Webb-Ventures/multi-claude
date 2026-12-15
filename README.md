@@ -3,7 +3,8 @@
 Small tools for running Claude Code through your own inference gateway and opening
 multiple Claude Desktop profiles on one Mac.
 
-- **`start-cc.sh`** launches the installed Claude Code CLI through a gateway.
+- **`start-cc.sh`** launches the installed Claude Code CLI through a gateway or
+  starts Remote Control for a named account with `--rc=<account>`.
 - **`claude_code_proxy.py`** configures Desktop's **local Code sessions only** to use
   the gateway, while Desktop keeps its normal account interface and Chat/Cowork
   routing. On Linux it starts the Claude Code CLI through the gateway and can keep
@@ -206,11 +207,23 @@ this standalone CLI wrapper, optionally add:
 This option does not override the Desktop profile launchers' individual Code
 config directories.
 
-**Remote Control:** this launcher still refuses `--rc`, `--remote-control`, and
-the Remote Control subcommand, and never silently changes to direct subscription
-inference to make RC work. To run Remote Control sessions, use
-`claude_code_proxy.py run`, which handles them explicitly (see
-[Remote Control sessions](#remote-control-sessions)).
+### Start a Remote Control server
+
+```sh
+./start-cc.sh --rc=work
+./start-cc.sh -C /path/to/project --rc=default --name "My project"
+```
+
+If `cc` is your alias for this script, `cc --rc=work` is equivalent to
+`claude-rc work`. It runs `claude rc` in the current terminal and stays available
+for new sessions when a conversation ends. Keep the process running.
+
+Put `--rc=<account>` after any directory or `--config` options and before Claude
+options. Use `default` for `~/.claude`, or a name from `./claude-rc --list`.
+Remote Control uses the selected subscription directly or through the configured
+[forward proxy](#remote-control-sessions). It bypasses the gateway. The wrapper
+still rejects bare `--rc`, `--remote-control`, and the `rc` and `remote-control`
+subcommands to prevent accidental subscription use.
 
 ## 3. Route normal Desktop's local Code sessions through the proxy
 

@@ -1,4 +1,4 @@
-"""Launch the installed Claude CLI through a configured gateway, never a direct fallback."""
+"""Launch Claude through the gateway or explicitly start Remote Control for a profile."""
 
 import importlib.util
 import os
@@ -75,11 +75,34 @@ def gateway_environment(gateway, settings):
     return env
 
 
+def launch_remote_control(profile, options, path, directory):
+    # Delegate to claude-rc without allowing a profile to act as a wrapper option.
+    if not profile or profile.startswith("-"):
+        print("multi-claude: use --rc=<account> (for example, --rc=default).", file=sys.stderr)
+        return 1
+    spec = importlib.util.spec_from_file_location("claude_code_proxy", Path(__file__).with_name("claude_code_proxy.py"))
+    proxy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(proxy)
+    if path is not None and not Path(path).expanduser().is_file():
+        print("multi-claude: --config requires an existing file.", file=sys.stderr)
+        return 1
+    try:
+        return proxy.rc_command([profile, *options], source=path, directory=directory)
+    except (OSError, ValueError):
+        print("multi-claude: Remote Control launch refused. Check the account and sign-in with "
+              "claude-rc --list, then check the Remote Control configuration and Claude installation.",
+              file=sys.stderr)
+        return 1
+
+
 def main(argv=None):
     try:
         path, directory, args = parse_args(sys.argv[1:] if argv is None else argv)
+        if args and args[0].startswith("--rc="):
+            return launch_remote_control(args[0][len("--rc="):], args[1:], path, directory)
         if requests_remote_control(args):
-            print("multi-claude: --rc / Remote Control is unavailable: supported gateway routing disables RC; no verified forward-proxy lane is implemented.", file=sys.stderr)
+            print("multi-claude: gateway routing disables RC. Use --rc=<account> before Claude options "
+                  "to start Remote Control on that subscription.", file=sys.stderr)
             return 1
         executable = shutil.which("claude")
         if executable is None:

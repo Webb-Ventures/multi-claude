@@ -778,7 +778,7 @@ def running_remote_control(config_dir, directory):
     return found
 
 
-def rc_command(argv, source=None, claude=None):
+def rc_command(argv, source=None, claude=None, directory=None):
     """claude-rc: Remote Control in this terminal for one named Claude account."""
     args = list(argv)
     if args and args[0] in ("-h", "--help"):
@@ -813,6 +813,8 @@ def rc_command(argv, source=None, claude=None):
     env, forward = remote_control_environment(parent, settings, use_config_dir=False)
     if config_dir is not None:
         env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+    if directory is not None:
+        os.chdir(Path(directory).expanduser())
     here = Path.cwd()
     if not IS_MACOS:
         duplicates = running_remote_control(config_dir, here)

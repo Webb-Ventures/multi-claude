@@ -1,5 +1,6 @@
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -68,14 +69,46 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cli.main([]), 1)
             load.assert_not_called()
 
+    def test_rc_account_starts_server_in_requested_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            project = home / "my project"
+            project.mkdir()
+            profile = home / ".claude-work"
+            profile.mkdir()
+            (profile / ".credentials.json").write_text("{}")
+            (home / "config.json").write_text(json.dumps({**SETTINGS, "profiles": {"client": str(profile)}}))
+            fake = home / "claude"
+            fake.write_text('#!/bin/sh\npwd -P\nprintf "%s\\n" "$CLAUDE_CONFIG_DIR" "$@"\n'
+                            'test -z "$ANTHROPIC_BASE_URL$ANTHROPIC_AUTH_TOKEN"\n')
+            fake.chmod(0o700)
+            env = {"HOME": str(home), "PATH": f"{home}:{Path(sys.executable).parent}:/usr/bin:/bin",
+                   "CLAUDE_CONFIG_DIR": "/wrong", "ANTHROPIC_BASE_URL": "https://gw.example",
+                   "ANTHROPIC_AUTH_TOKEN": TOKEN, "MULTI_CLAUDE_CONFIG": str(home / "missing.json")}
+            for args in (["-C", project.name, "--rc=work"],
+                         ["--config", "config.json", project.name, "--rc=client"]):
+                with self.subTest(args=args):
+                    result = subprocess.run([ROOT / "start-cc.sh", *args, "--name", "Project server"],
+                                            env=env, cwd=home, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(),
+                                     [str(project), str(profile), "remote-control", "--name", "Project server"])
+                    self.assertNotIn(TOKEN, result.stderr)
+            for args in (["--rc="], ["--rc=--list"], ["--rc=unknown"], ["--config", "missing.json", "--rc=work"]):
+                with self.subTest(args=args):
+                    result = subprocess.run([ROOT / "start-cc.sh", *args], env=env, cwd=home,
+                                            capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+
     def test_rc_rejected_under_isolated_python_without_network(self):
-        for args in (["--rc"], ["--rc=session"], ["--remote-control"], ["rc"], ["remote-control"],
+        for args in (["--rc"], ["--verbose", "--rc=session"], ["--remote-control"], ["rc"], ["remote-control"],
                      ["--verbose", "rc"], ["--verbose", "remote-control"],
                      ["--model", "test-model", "--verbose", "rc"],
                      ["--model=test-model", "remote-control"],
                      ["--debug=hooks", "rc"], ["-cv", "remote-control"],
                      ["--allowed-tools", "Read", "Edit", "--verbose", "rc"],
-                     ["--verbose", "--rc"], ["--print", "prompt", "--remote-control"]):
+                     ["--verbose", "--rc"], ["-p", "--rc=work"], ["--print", "prompt", "--remote-control"]):
             with self.subTest(args=args):
                 result = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "claude_cli.py"), *args], capture_output=True, text=True, env={})
                 self.assertEqual(result.returncode, 1)
@@ -90,7 +123,7 @@ class CliTests(unittest.TestCase):
                  ["--tools", "rc", "remote-control"],
                  ["--verbose", "--", "rc"], ["prompt", "rc"],
                  ["mcp", "list", "remote-control"],
-                 ["--system-prompt", "--rc", "prompt"],
+                 ["--system-prompt", "--rc", "prompt"], ["--system-prompt", "--rc=work"], ["--", "--rc=work"],
                  ["--unrecognized-option", "rc"])
         gateway = cli.config.Gateway(SETTINGS["gateway_urls"][0], TOKEN)
         with patch.object(cli.shutil, "which", return_value="/test/claude"), \
