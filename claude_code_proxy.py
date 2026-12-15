@@ -72,7 +72,11 @@ def engine_environment(parent, gateway):
         env.pop(name, None)
     env["ANTHROPIC_BASE_URL"] = gateway.url
     env["ANTHROPIC_AUTH_TOKEN"] = gateway.token
-    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    # Not CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: it turns off feature-flag fetching, which
+    # leaves auto mode with no classifier fallback when the gateway drops the server-side check.
+    env.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
+    env["DISABLE_AUTOUPDATER"] = "1"
+    env["DISABLE_ERROR_REPORTING"] = "1"
     exclusions = []
     for value in (env.get("NO_PROXY", ""), env.get("no_proxy", ""), gateway.parsed.hostname):
         for host in value.split(","):

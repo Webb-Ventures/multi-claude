@@ -85,10 +85,15 @@ class ProxyTests(unittest.TestCase):
     def test_engine_environment_does_not_modify_parent_or_use_account_token(self):
         parent = {"ANTHROPIC_API_KEY": "account-secret", "CLAUDE_CODE_OAUTH_TOKEN": "account-oauth",
                   "ANTHROPIC_BASE_URL": "https://old.example", "CLAUDE_CODE_USE_BEDROCK": "1",
-                  "NO_PROXY": "localhost", "no_proxy": "other.example", "SESSION_MARKER": "keep"}
+                  "NO_PROXY": "localhost", "no_proxy": "other.example", "SESSION_MARKER": "keep",
+                  "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
         original = parent.copy()
         env = proxy.engine_environment(parent, self.gateway)
         self.assertEqual(parent, original)
+        # Feature flags must stay fetchable so auto mode keeps its classifier fallback.
+        self.assertNotIn("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", env)
+        self.assertEqual(env["DISABLE_AUTOUPDATER"], "1")
+        self.assertEqual(env["DISABLE_ERROR_REPORTING"], "1")
         self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "test-token")
         self.assertEqual(env["ANTHROPIC_BASE_URL"], self.gateway.url)
         self.assertNotIn("ANTHROPIC_API_KEY", env)
