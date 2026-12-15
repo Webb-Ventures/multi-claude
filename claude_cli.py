@@ -1,10 +1,16 @@
-"""Launch the installed Claude CLI through a configured gateway, never a direct fallback."""
+"""Launch Claude through the gateway or explicitly start Remote Control for a profile."""
 
+from contextlib import contextmanager
 import importlib.util
+import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
+import subprocess
 import sys
+import tempfile
 
 # -I intentionally excludes this directory from sys.path; load only our sibling helper.
 _spec = importlib.util.spec_from_file_location("multi_claude_config", Path(__file__).with_name("multi_claude_config.py"))
@@ -75,11 +81,111 @@ def gateway_environment(gateway, settings):
     return env
 
 
+@contextmanager
+def chat_proxy(gateway):
+    """Give the proxy its credentials over a pipe. Only Claude receives its private address."""
+    tools = {"PATH": os.environ.get("PATH", os.defpath)}
+    with tempfile.TemporaryDirectory(prefix="multi-claude-rc-") as folder:
+        cert, key = Path(folder) / "api.pem", Path(folder) / "key.pem"
+        # A single-host leaf trusted only by this launch. Never install a CA.
+        result = subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
+            "-subj", "/CN=api.anthropic.com", "-addext", "subjectAltName=DNS:api.anthropic.com",
+            "-addext", "basicConstraints=critical,CA:FALSE", "-keyout", key, "-out", cert,
+        ], env=tools, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            raise ValueError("Cannot create a temporary TLS certificate.")
+        payload = {"gateway": {"url": gateway.url, "token": gateway.token},
+                   "cert": cert.read_text(), "key": key.read_text()}
+        key.unlink()
+        with subprocess.Popen(["node", Path(__file__).with_name("rc_gateway.cjs")],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              start_new_session=True, text=True, env=tools) as proxy:
+            try:
+                proxy.stdin.write(json.dumps(payload) + "\n")
+                proxy.stdin.flush()
+                if not select.select([proxy.stdout], [], [], 10)[0]:
+                    raise ValueError("Proxy startup timed out.")
+                address = proxy.stdout.readline().strip()
+                if not address:
+                    raise ValueError("Proxy startup failed.")
+                yield proxy, address, cert
+            finally:
+                proxy.terminate()
+
+
+def run_gateway_rc(argv, env, settings):
+    """Keep the selected profile on the RC server and route its chat over a private proxy."""
+    if not settings.get("gateway_urls"):
+        raise ValueError("Remote Control requires a gateway.")
+    if settings.get("remote_control", {}).get("forward_proxy_url"):
+        print("multi-claude: --rc=<account> cannot chain remote_control.forward_proxy_url.", file=sys.stderr)
+        return 1
+    gateway = config.select_gateway([config.Gateway(url, settings["gateway_token"])
+                                     for url in settings["gateway_urls"]])
+    for name in list(env):
+        if name.startswith("MULTI_CLAUDE_GATEWAY") or name in (
+            "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "ANTHROPIC_UNIX_SOCKET",
+        ):
+            env.pop(name)
+    with chat_proxy(gateway) as (proxy, address, cert):
+        env["HTTPS_PROXY"] = env["https_proxy"] = address
+        env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+        env["NODE_EXTRA_CA_CERTS"] = str(cert)
+        # First-party Claude may gzip requests that an Anthropic-compatible gateway expects as JSON.
+        env["CLAUDE_CODE_GZIP_REQUEST_BODIES"] = "0"
+        print("multi-claude: chat via the configured gateway, Remote Control via Claude.", file=sys.stderr)
+        with subprocess.Popen(argv, env=env) as server:
+            def forward(signum, frame):
+                server.send_signal(signum)
+
+            handlers = {sig: signal.signal(sig, forward) for sig in (signal.SIGHUP, signal.SIGTERM)}
+            try:
+                while proxy.poll() is None:
+                    try:
+                        return server.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    except KeyboardInterrupt:
+                        # The terminal sends Ctrl+C to Claude as well.
+                        continue
+                print("multi-claude: chat proxy stopped. Stopping Remote Control.", file=sys.stderr)
+                server.terminate()
+                return 1
+            finally:
+                for sig, handler in handlers.items():
+                    signal.signal(sig, handler)
+
+
+def launch_remote_control(profile, options, path, directory):
+    # Delegate to claude-rc without allowing a profile to act as a wrapper option.
+    if not profile or profile.startswith("-"):
+        print("multi-claude: use --rc=<account> (for example, --rc=default).", file=sys.stderr)
+        return 1
+    spec = importlib.util.spec_from_file_location("claude_code_proxy", Path(__file__).with_name("claude_code_proxy.py"))
+    proxy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(proxy)
+    if path is not None and not Path(path).expanduser().is_file():
+        print("multi-claude: --config requires an existing file.", file=sys.stderr)
+        return 1
+    try:
+        return proxy.rc_command([profile, *options], source=path, directory=directory, run=run_gateway_rc)
+    except (OSError, ValueError):
+        print("multi-claude: Remote Control launch refused. Check the account with claude-rc --list, "
+              "gateway configuration and reachability, Claude, Node.js and OpenSSL.",
+              file=sys.stderr)
+        return 1
+
+
 def main(argv=None):
     try:
         path, directory, args = parse_args(sys.argv[1:] if argv is None else argv)
+        if args and args[0].startswith("--rc="):
+            return launch_remote_control(args[0][len("--rc="):], args[1:], path, directory)
         if requests_remote_control(args):
-            print("multi-claude: --rc / Remote Control is unavailable: supported gateway routing disables RC; no verified forward-proxy lane is implemented.", file=sys.stderr)
+            print("multi-claude: gateway routing disables RC. Use --rc=<account> before Claude options "
+                  "to start Remote Control on that subscription.", file=sys.stderr)
             return 1
         executable = shutil.which("claude")
         if executable is None:

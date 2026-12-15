@@ -3,7 +3,8 @@
 Small tools for running Claude Code through your own inference gateway and opening
 multiple Claude Desktop profiles on one Mac.
 
-- **`start-cc.sh`** launches the installed Claude Code CLI through a gateway.
+- **`start-cc.sh`** launches the installed Claude Code CLI through a gateway or
+  starts Remote Control for a named account with `--rc=<account>`.
 - **`claude_code_proxy.py`** configures Desktop's **local Code sessions only** to use
   the gateway, while Desktop keeps its normal account interface and Chat/Cowork
   routing. On Linux it starts the Claude Code CLI through the gateway and can keep
@@ -27,7 +28,7 @@ mode modifies the original installation.
 > authentication, configuration, and troubleshooting.
 
 This is an unofficial toolkit, not an Anthropic or CLIProxyAPI product. It does not
-include Claude Desktop, Claude Code, a proxy server, provider credentials, or
+include Claude Desktop, Claude Code, CLIProxyAPI, provider credentials, or
 subscription entitlements.
 
 ## Important limits up front
@@ -68,6 +69,9 @@ For the CLI launcher:
 - Claude Code installed and available as `claude` on `PATH`.
 - A gateway implementing Anthropic's Messages API, including streaming and tool
   use. The Desktop preflight also requires `GET /v1/models`.
+- For `start-cc.sh --rc=<account>`, install Node.js 18+ and OpenSSL with
+  `req -addext` support on `PATH`. Sign in to a Remote Control eligible Claude
+  account. No npm packages are required.
 
 For `claude_code_proxy.py` on a Linux server:
 
@@ -206,11 +210,45 @@ this standalone CLI wrapper, optionally add:
 This option does not override the Desktop profile launchers' individual Code
 config directories.
 
-**Remote Control:** this launcher still refuses `--rc`, `--remote-control`, and
-the Remote Control subcommand, and never silently changes to direct subscription
-inference to make RC work. To run Remote Control sessions, use
-`claude_code_proxy.py run`, which handles them explicitly (see
-[Remote Control sessions](#remote-control-sessions)).
+### Start a Remote Control server
+
+```sh
+./start-cc.sh --rc=work
+./start-cc.sh -C /path/to/project --rc=default --name "My project"
+```
+
+If `cc` is your alias for this script, `cc --rc=work` advertises a persistent
+`claude rc` server on the work account. Leave the terminal running to accept new
+sessions. Chat uses the same configured CLIProxyAPI gateway as ordinary `cc`.
+
+Put `--rc=<account>` after any directory or `--config` options and before Claude
+options. Use `default` for `~/.claude`, or a name from `./claude-rc --list`.
+The wrapper still rejects bare `--rc`, `--remote-control`, and the `rc` and
+`remote-control` subcommands.
+
+#### How traffic is routed
+
+[Claude Code disables Remote Control with a custom API base URL](https://code.claude.com/docs/en/remote-control#requirements).
+This launcher uses [Claude's HTTPS proxy settings](https://code.claude.com/docs/en/network-config)
+instead. This is an unofficial integration. Check your gateway logs for a
+`POST /v1/messages` when you send a test message from the selected account.
+
+- A private, authenticated loopback proxy handles HTTPS for this process and
+  its children. It decrypts traffic for `api.anthropic.com` using a temporary
+  single-host certificate trusted through `NODE_EXTRA_CA_CERTS`. It changes no
+  system trust settings and does not log traffic. Other HTTPS hosts use encrypted
+  tunnels.
+- The proxy sends `/v1/messages` and `/v1/messages/count_tokens` to the gateway
+  with the gateway token. Account authorization headers and cookies stay out of
+  those requests. Gateway failures return an error without a direct retry.
+- Registration, session events, and other API requests continue to Anthropic
+  with the selected account. Remote Control still syncs messages with Claude.
+- The gateway must be reachable at startup. This mode cannot be combined with
+  `remote_control.forward_proxy_url`. Avoid overriding the launcher's proxy or
+  certificate settings in Claude settings or hooks. Routing depends on the
+  CLI honoring those settings and using the listed endpoints.
+
+The standalone `claude-rc work` command keeps its existing subscription routing.
 
 ## 3. Route normal Desktop's local Code sessions through the proxy
 
@@ -444,7 +482,9 @@ All other sessions keep using the gateway. Optional settings:
   presents its own certificate.
 - `"enabled": false` refuses Remote Control sessions instead.
 
-This repository does not include a forward proxy.
+These settings apply to the standalone subscription route. The
+[`start-cc.sh --rc=<account>` launcher](#start-a-remote-control-server) manages
+its own local HTTPS proxy for gateway chat.
 
 ## 4. Create multiple named Desktop profile apps
 
@@ -649,6 +689,7 @@ accounts, or purge history.
 
 ```sh
 python3 -I -B -m unittest discover -s tests -v
+node --test tests/rc_gateway.test.cjs
 sh -n start-cc.sh
 ```
 
