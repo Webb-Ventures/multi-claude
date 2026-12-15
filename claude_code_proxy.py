@@ -778,7 +778,7 @@ def running_remote_control(config_dir, directory):
     return found
 
 
-def rc_command(argv, source=None, claude=None, directory=None):
+def rc_command(argv, source=None, claude=None, directory=None, run=None):
     """claude-rc: Remote Control in this terminal for one named Claude account."""
     args = list(argv)
     if args and args[0] in ("-h", "--help"):
@@ -821,10 +821,14 @@ def rc_command(argv, source=None, claude=None, directory=None):
         if duplicates:
             print(f"claude-rc: note: Remote Control for {name!r} is already running here "
                   f"(pid {', '.join(map(str, duplicates))}); starting another.", file=sys.stderr)
+    argv = [str(executable), "remote-control", *args]
+    if run is not None:
+        print(f"claude-rc: {name} ({email or config_dir or '~/.claude'}) in {here}", file=sys.stderr)
+        return run(argv, env, settings)
     route = f"through the forward proxy {forward}" if forward else "directly to Anthropic"
     print(f"claude-rc: {name} ({email or config_dir or '~/.claude'}) in {here}; inference goes {route}.",
           file=sys.stderr, flush=True)
-    os.execve(str(executable), [str(executable), "remote-control", *args], env)
+    os.execve(str(executable), argv, env)
 
 
 def main(argv=None):
