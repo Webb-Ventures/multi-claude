@@ -10,7 +10,9 @@ multiple Claude Desktop profiles on one Mac.
   routing. On Linux it starts the Claude Code CLI through the gateway and can keep
   a **Remote Control** session running as a background systemd service.
 - **`claude-rc`** starts Remote Control in your terminal for one named Claude
-  account: `claude-rc`, `claude-rc work`.
+  account: `claude-rc`, `claude-rc work`. `claude-rc --run` runs one unattended
+  session from a prompt file, with Remote Control on, and reports its outcome in a
+  result file and its exit code.
 - **`claude_profiles.py`** builds named, colour-coded `.app` launchers or optional
   full runtime copies with separate Desktop account data and, by default,
   separate Claude Code configuration.
@@ -373,6 +375,7 @@ claude-rc                      # default account (~/.claude)
 claude-rc work                 # ~/.claude-work
 claude-rc work --spawn worktree
 claude-rc --list               # profiles, their accounts, and sign-in
+claude-rc --list --json        # the same, for scripts
 ```
 
 A profile is any `~/.claude-NAME` directory, plus `default` for `~/.claude`. To use
@@ -390,6 +393,147 @@ if you set one. The gateway settings in the config file are optional for
 `claude-rc`. On Linux it stops with the exact sign-in command when a profile has no
 saved sign-in, and notes when that account already has Remote Control running in
 the same folder. On macOS the sign-in is in the Keychain, so it is not checked.
+
+`claude-rc --list --json` prints one object per profile, in the same order as
+`--list`:
+
+```json
+[
+  {"name": "default", "config_dir": "/home/me/.claude", "email": "me@example.com", "signed_in": true},
+  {"name": "wv-2", "config_dir": "/home/me/.claude-wv-2", "email": null, "signed_in": false}
+]
+```
+
+`signed_in` is `true` when the profile has a saved sign-in, `false` when it has
+none, and `null` on macOS, where the sign-in is in the Keychain and is not
+checked. A saved sign-in can still be expired or refused; only a run finds that
+out (exit code 4 below). `email` is `null` when Claude has not recorded one.
+
+### `claude-rc --run`: one unattended session
+
+`claude-rc --run` runs one Claude Code session for a named account without a
+terminal: it reads the prompt from a file, turns Remote Control on so the session
+can be opened live from claude.ai/code or the Claude app, ends when the prompt's
+turn ends, and writes the outcome to a result file. It is meant for supervisors,
+such as a worker that starts runs under systemd or in tmux.
+
+```sh
+claude-rc --run work --prompt-file task.md --result /tmp/run/result.json --dir ~/proj
+claude-rc --run work --prompt-file task.md --result result.json --dir ~/proj \
+  -- --permission-mode auto --max-turns 50
+claude-rc --run work --model gpt-5.6-terra --prompt-file review.md --result result.json --dir ~/proj
+```
+
+| Option | Meaning |
+| --- | --- |
+| `PROFILE` | Required. The account, named as for `claude-rc`: `default` (`~/.claude`), `NAME` (`~/.claude-NAME`) or a configured profile. |
+| `--prompt-file FILE` | Required. The prompt, as UTF-8 text. It is sent as the session's first message, unchanged. |
+| `--result FILE` | Required. Where the result file goes: a file path in an existing folder you can write to. An existing file is replaced. |
+| `--dir DIR`, `-C DIR` | The working folder. Default: the current folder. |
+| `--model MODEL` | Run on the **gateway lane**: chat goes to the configured gateway with this model, through the same private proxy as `start-cc.sh --rc`. Remote Control stays on the account. Without `--model`, the account's subscription serves inference (directly, or through `remote_control.forward_proxy_url`). |
+| `--config FILE` | The multi-claude config file. Default: the usual lookup. |
+| `-- OPTIONS` | Everything after `--` goes to Claude, such as `--permission-mode`, `--allowedTools`, `--max-turns`, `--settings`, `--resume`. The options the run mode sets itself are refused: `-p`, `--print`, `--input-format`, `--output-format`, `--model`, `--remote-control`, `--rc`, `--bg`, `--background`, `--replay-user-messages`, `--sdk-url`. |
+
+The session gets the profile's account and nothing of the caller's Claude
+session: an exported `CLAUDE_CONFIG_DIR`, gateway variables and the variables a
+running Claude session sets for its children (`CLAUDECODE`, `CLAUDE_CODE_SESSION_*`,
+`CLAUDE_CODE_BRIDGE_*` and the like) are dropped. A run started from inside
+another Claude session is still a new session of its own.
+
+Nobody answers permission prompts in this mode. Claude denies a tool its settings
+do not allow, so pass a permission mode or allowed tools after `--`.
+
+**Output.** stdout carries Claude's own stream-json events, one JSON object per
+line, unchanged, for a caller that wants to follow the run. Notices from
+multi-claude go to stderr. Neither stream ever carries the gateway token.
+
+**Exit codes.**
+
+| Code | Status in the result file | Meaning |
+| --- | --- | --- |
+| `0` | `finished` | The prompt's turn ended normally. |
+| `1` | `failed` | Anything else: Claude failed or stopped early (for example `--max-turns`), exited before the turn ended, could not be found, the gateway lane had no gateway, or the run was stopped by `SIGTERM`, `SIGINT` or `SIGHUP`. |
+| `2` | none | The invocation was refused: a bad or missing option, an unknown profile, a missing or empty prompt file, a missing folder. Nothing ran and **no result file is written**. |
+| `3` | `usage_limit` | The account (or, on the gateway lane, the gateway) refused for a usage or rate limit. Another account may still run it. |
+| `4` | `not_signed_in` | The account cannot be used until someone acts on it: it has no saved sign-in (checked before Claude starts), its sign-in expired or was refused, or its subscription cannot use Claude Code. |
+
+A limit or sign-in status is only ever given to a turn that failed; a finished
+turn that mentions `/login` is still `finished`.
+
+**Result file.** Written once, atomically (a temporary file renamed into place),
+for every exit code except `2`. Read `status`; ignore fields you do not know, as
+later versions may add some. Version `1`:
+
+```json
+{
+  "version": 1,
+  "status": "finished",
+  "exit_code": 0,
+  "profile": "work",
+  "lane": "subscription",
+  "model": "claude-opus-5-5",
+  "directory": "/home/me/proj",
+  "session_id": "00000000-0000-4000-8000-000000000000",
+  "remote_control": {
+    "enabled": true,
+    "session_url": "https://claude.ai/code/session_EXAMPLE",
+    "error": null
+  },
+  "final_message": "/home/me/proj",
+  "error": null,
+  "usage_limit_resets_at": null,
+  "num_turns": 2,
+  "started_at": "2026-12-19T06:31:47.773Z",
+  "finished_at": "2026-12-19T06:32:03.318Z",
+  "duration_ms": 15545,
+  "api_duration_ms": 5706,
+  "claude_exit_code": 0
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `status`, `exit_code` | As in the table above. |
+| `profile`, `lane`, `directory` | What ran: the profile, `subscription` or `gateway`, and the working folder. |
+| `model` | The model Claude reported for the session, else the `--model` asked for, else `null`. |
+| `session_id` | Claude Code's session id, for `-- --resume <id>` in a later run; `null` if Claude never started. |
+| `remote_control` | `enabled` and `session_url` (the claude.ai/code page of the live session) when Remote Control came on; otherwise `enabled: false` and `error` says why. A run whose Remote Control is refused still runs. |
+| `final_message` | The text of the turn's final reply when it finished; otherwise `null`. |
+| `error` | Why the run did not finish, in words; `null` when `finished`. |
+| `usage_limit_resets_at` | For `usage_limit`, when the account's limit resets, if Claude said (ISO 8601); otherwise `null`. |
+| `num_turns`, `api_duration_ms` | As Claude reported them for the turn; `null` if it never reported. |
+| `started_at`, `finished_at`, `duration_ms` | Wall-clock times of the whole run, in UTC. |
+| `claude_exit_code` | Claude's own exit code; `null` if it never started. |
+
+**How it works.** Claude Code ignores `--remote-control` in print mode (checked
+with Claude Code 2.1.353: the session runs, but never registers). So the run
+starts `claude -p --input-format stream-json --output-format stream-json
+--verbose`, sends the stream-json `initialize` and `remote_control`
+(`enabled: true`) control requests, waits for their answers (60 seconds at most),
+then sends the prompt as a user message. When the turn's `result` arrives it
+closes Claude's input, so Claude exits, and allows it 30 seconds to do so. Claude
+asks this mode nothing it can answer, so any control request Claude sends is
+refused rather than left waiting. The `remote_control` request is not part of
+Claude Code's documented options; re-check this mode after Claude Code updates.
+
+The run ends with the prompt's turn. A message someone sends from the app while it
+runs joins that session, but nothing is answered after the turn's result. There is
+no time limit: a supervisor stops a run with `SIGTERM`, which is reported as
+`failed`.
+
+**Under systemd, with nobody attached: verified.** On hp-office (Ubuntu, Claude
+Code 2.1.353), runs started as transient user services
+(`systemd-run --user --wait`, stdout to a file, no terminal, nobody watching the
+session in the app) ran to completion with Remote Control on, on 2026-12-19:
+
+- a trivial prompt that ran one allowed Bash command: `finished` in 16 seconds;
+- one that ran `sleep 120` first: `finished` in 2 minutes 14 seconds;
+- the same trivial prompt on the gateway lane (`--model gpt-5.6-terra`):
+  `finished` in 9 seconds.
+
+A user service stops when its user's last session ends unless lingering is on
+(`loginctl enable-linger <user>`), so a supervisor that must outlive logins needs
+lingering, or a system service with `User=`.
 
 ### Background Remote Control service
 
@@ -443,8 +587,10 @@ missing, it is set to `/run/user/<uid>`. Without systemd, run
 `claude_code_proxy.py run -- remote-control` under tmux or another supervisor
 instead.
 
-Starting a Remote Control session headlessly under systemd has not been verified on
-every Claude Code version. Check the logs after installing.
+Starting a Remote Control *server* headlessly under systemd has not been verified on
+every Claude Code version. Check the logs after installing. (For one unattended
+session rather than a server, see [`claude-rc --run`](#claude-rc---run-one-unattended-session),
+which has been verified under systemd.)
 
 ### Remote Control sessions
 
@@ -694,6 +840,7 @@ sh -n start-cc.sh
 ```
 
 Tests use temporary directories, fake credentials and mocked connectivity/exec.
+`claude-rc --run` is tested end to end against a fake Claude that speaks stream-json.
 They cover configuration validation, folder/argument handling, exact Desktop engine
 forwarding, interrupted policy installation/removal, profile isolation, copy-mode
 conversion/refresh, helper naming, entitlement filtering, signing order and safe
