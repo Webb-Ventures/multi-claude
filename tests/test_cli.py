@@ -123,6 +123,10 @@ class CliTests(unittest.TestCase):
             profile = home / ".claude-work"
             profile.mkdir()
             (profile / ".credentials.json").write_text("{}")
+            # Any profile claude-rc --list knows, not only wv and bts: a hyphenated folder name too.
+            hyphenated = home / ".claude-wv-2"
+            hyphenated.mkdir()
+            (hyphenated / ".credentials.json").write_text("{}")
             settings = {**SETTINGS, "profiles": {"client": str(profile)},
                         "gateway_urls": [f"http://127.0.0.1:{gw.server_port}/chat"]}
             (home / "config.json").write_text(json.dumps(settings))
@@ -149,14 +153,15 @@ assert reply.status == 200 and reply.read() == b"data: hello\\n\\n"
                    "CLAUDE_CONFIG_DIR": "/wrong", "ANTHROPIC_BASE_URL": "https://gw.example",
                    "NO_PROXY": "*", "CLAUDE_CODE_OAUTH_TOKEN": "wrong",
                    "ANTHROPIC_AUTH_TOKEN": TOKEN, "MULTI_CLAUDE_CONFIG": str(home / "config.json")}
-            for args in (["-C", project.name, "--rc=work"],
-                         ["--config", "config.json", project.name, "--rc=client"]):
+            for args, account in ((["-C", project.name, "--rc=work"], profile),
+                                  (["--config", "config.json", project.name, "--rc=client"], profile),
+                                  ([project.name, "--rc=wv-2"], hyphenated)):
                 with self.subTest(args=args):
                     result = subprocess.run([ROOT / "start-cc.sh", *args, "--name", "Project server"],
                                             env=env, cwd=home, capture_output=True, text=True, timeout=20)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.splitlines(),
-                                     [str(project), str(profile), "remote-control", "--name", "Project server"])
+                                     [str(project), str(account), "remote-control", "--name", "Project server"])
                     self.assertNotIn(TOKEN, result.stderr)
                     path, headers, body = requests.pop()
                     self.assertEqual((path, body), ("/chat/v1/messages?beta=true", b"{}"))

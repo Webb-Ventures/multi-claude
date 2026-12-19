@@ -709,7 +709,8 @@ def describe_remote_control(settings):
 
 
 RC_USAGE = """usage: claude-rc [PROFILE] [claude remote-control options]
-       claude-rc --list
+       claude-rc --list [--json]
+       claude-rc --run PROFILE --prompt-file FILE --result FILE [--dir DIR] [--model MODEL] [-- claude options]
 
 Start Claude Code Remote Control in this terminal and folder for one Claude account.
 PROFILE is a Claude config directory: none or "default" is ~/.claude, "NAME" is
@@ -722,6 +723,9 @@ examples:
   claude-rc                     default account
   claude-rc work                ~/.claude-work
   claude-rc work --spawn worktree
+  claude-rc --list --json       profiles and sign-in as JSON
+  claude-rc --run work --prompt-file task.md --result result.json --dir ~/proj
+                                one unattended session; see claude-rc --run --help
 """
 
 
@@ -790,6 +794,14 @@ def rc_command(argv, source=None, claude=None, directory=None, run=None):
         return
     settings = rc_settings(source)
     profiles = profile_dirs(settings)
+    if args[:2] == ["--list", "--json"] and len(args) == 2:
+        listing = []
+        for name, config_dir in profiles.items():
+            signed_in, email = profile_account(config_dir)
+            listing.append({"name": name, "config_dir": str(config_dir or Path.home() / ".claude"),
+                            "email": email, "signed_in": signed_in})
+        print(json.dumps(listing, indent=2))
+        return
     if args and args[0] == "--list":
         for name, config_dir in profiles.items():
             signed_in, email = profile_account(config_dir)
@@ -837,6 +849,11 @@ def rc_command(argv, source=None, claude=None, directory=None, run=None):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:2] == ["rc", "--run"]:
+        spec = importlib.util.spec_from_file_location("multi_claude_run", HERE / "multi_claude_run.py")
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        return run.main(argv[2:], sys.modules[__name__])
     if argv and argv[0] == "rc":
         rc_command(argv[1:])
         return
@@ -920,7 +937,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (OSError, ValueError, KeyError) as error:
         print(f"{'claude-rc' if sys.argv[1:2] == ['rc'] else 'claude-code-proxy'}: {error}", file=sys.stderr)
         sys.exit(1)
