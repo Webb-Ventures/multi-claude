@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socketserver
 import subprocess
 import sys
@@ -103,14 +104,59 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(env["NO_PROXY"], "localhost,other.example,primary.example")
         self.assertEqual(env["NO_PROXY"], env["no_proxy"])
 
-    def test_exact_engine_and_arguments_are_execed(self):
+    def run_engine(self, parent, args):
+        cli = mock.MagicMock()
+        cli.run_via_proxy.return_value = 7
+        with mock.patch.dict(proxy.os.environ, parent, clear=True), \
+                mock.patch.object(proxy, "select_gateway", return_value=self.gateway), \
+                mock.patch.object(proxy, "load_cli", return_value=cli), \
+                mock.patch.object(proxy.os, "execve") as execute:
+            result = proxy.execute_engine(["--", *args], self.source)
+        return result, cli.run_via_proxy, execute
+
+    def make_engine(self):
         engine = self.root / "bundled-claude"
         engine.write_text("#!/bin/sh\nexit 0\n")
         engine.chmod(0o700)
+        return engine
+
+    def test_desktop_engine_stays_first_party_with_chat_through_the_proxy(self):
+        engine = self.make_engine()
         args = [str(engine), "--version", "argument with spaces"]
-        with mock.patch.object(proxy, "select_gateway", return_value=self.gateway), \
-                mock.patch.object(proxy.os, "execve") as execute:
-            proxy.execute_engine(["--", *args], self.source)
+        parent = {"ANTHROPIC_BASE_URL": "https://api.anthropic.com", "CLAUDE_CODE_HOST_AUTH_ENV_VAR": "ANTHROPIC_AUTH_TOKEN",
+                  "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                  "SESSION_MARKER": "keep"}
+        result, run, execute = self.run_engine(parent, args)
+        self.assertEqual(result, 7)
+        execute.assert_not_called()
+        command, env, gateway = run.call_args.args
+        self.assertEqual((command, gateway), (args, self.gateway))
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://api.anthropic.com")
+        self.assertNotIn("test-token", json.dumps(env))
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
+        # Desktop withheld its sign-in, so the engine falls back to its own Claude Code login.
+        self.assertNotIn("CLAUDE_CODE_HOST_AUTH_ENV_VAR", env)
+        self.assertNotIn("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", env)
+        # Feature flags must stay fetchable so auto mode keeps its classifier fallback.
+        self.assertNotIn("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", env)
+        self.assertEqual((env["DISABLE_AUTOUPDATER"], env["DISABLE_ERROR_REPORTING"]), ("1", "1"))
+        self.assertEqual(env["SESSION_MARKER"], "keep")
+
+    def test_desktop_sign_in_is_kept_when_given(self):
+        engine = self.make_engine()
+        parent = {"CLAUDE_CODE_HOST_AUTH_ENV_VAR": "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN": "desktop-account",
+                  "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST": "1"}
+        _, run, _ = self.run_engine(parent, [str(engine)])
+        env = run.call_args.args[1]
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "desktop-account")
+        self.assertEqual(env["CLAUDE_CODE_HOST_AUTH_ENV_VAR"], "ANTHROPIC_AUTH_TOKEN")
+        self.assertEqual(env["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"], "1")
+
+    def test_other_api_host_keeps_the_base_url_route(self):
+        engine = self.make_engine()
+        args = [str(engine), "--version"]
+        _, run, execute = self.run_engine({"ANTHROPIC_BASE_URL": "https://other.example"}, args)
+        run.assert_not_called()
         self.assertEqual(execute.call_args.args[:2], (str(engine), args))
         self.assertEqual(execute.call_args.args[2]["ANTHROPIC_AUTH_TOKEN"], "test-token")
 
@@ -125,16 +171,18 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(parts[-1], "--")
         self.assertNotIn("test-token", command)
 
+    @unittest.skipUnless(shutil.which("node") and shutil.which("openssl"), "needs Node.js and OpenSSL")
     def test_process_handshake_stdout_is_unmodified(self):
         handler = socketserver.BaseRequestHandler
         with socketserver.TCPServer(("127.0.0.1", 0), handler) as listener:
             port = listener.server_address[1]
             self.write_json(self.source, {"gateway_urls": [f"http://127.0.0.1:{port}/"], "gateway_token": "test-token"})
             engine = self.root / "bundled-claude"
-            engine.write_text("#!/bin/sh\nprintf '%s\\n' \"$1\"\n")
+            engine.write_text("#!/bin/sh\nprintf '%s\\n' \"$1\"\ncase $HTTPS_PROXY in http://*@127.0.0.1:*) ;; *) exit 9 ;; esac\n")
             engine.chmod(0o700)
             command = json.loads(proxy.wrapper_command(self.source)) + [str(engine), "--version"]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "ANTHROPIC_BASE_URL": "https://api.anthropic.com"}
+            result = subprocess.run(command, capture_output=True, text=True, timeout=20, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "--version\n")
         self.assertEqual(result.stderr, "")

@@ -100,16 +100,22 @@ class RemoteControlTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "JSON object"):
             proxy.launch_environment(["--rc"], {**self.settings, "remote_control": []}, {})
 
-    def test_desktop_exec_keeps_its_config_dir_for_remote_control(self):
+    def test_desktop_exec_keeps_its_config_dir_and_stays_first_party(self):
         self.write_config(config_dir=str(self.root / "rc-profile"))
-        stderr = io.StringIO()
-        with mock.patch.dict(proxy.os.environ, self.parent, clear=True), \
-                mock.patch.object(proxy.os, "execve") as execute, contextlib.redirect_stderr(stderr):
-            proxy.execute_engine([str(self.engine), "--remote-control"], self.source)
-        env = execute.call_args.args[2]
+        parent = {**self.parent, "ANTHROPIC_BASE_URL": "https://api.anthropic.com"}
+        cli = mock.MagicMock()
+        cli.run_via_proxy.return_value = 0
+        with mock.patch.dict(proxy.os.environ, parent, clear=True), \
+                mock.patch.object(proxy, "select_gateway", return_value=self.gateway), \
+                mock.patch.object(proxy, "load_cli", return_value=cli), \
+                mock.patch.object(proxy.os, "execve") as execute:
+            self.assertEqual(proxy.execute_engine([str(self.engine), "--remote-control"], self.source), 0)
+        execute.assert_not_called()
+        command, env, gateway = cli.run_via_proxy.call_args.args
+        self.assertEqual(command, [str(self.engine), "--remote-control"])
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "/desktop/profile")
-        self.assertNotIn("ANTHROPIC_BASE_URL", env)
-        self.assertIn("Remote Control", stderr.getvalue())
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://api.anthropic.com")
+        self.assertIs(gateway, self.gateway)
 
     def test_run_finds_claude_and_routes_by_session_type(self):
         self.write_config(config_dir=str(self.root / "rc-profile"))
