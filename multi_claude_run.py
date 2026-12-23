@@ -395,10 +395,7 @@ def attempt(args, proxy, settings, config_dir, output, started, clock, outcome, 
             gateway = proxy.select_gateway([proxy.Gateway(url, settings["gateway_token"])
                                             for url in settings["gateway_urls"]])
             with cli.chat_proxy(gateway) as (chat, address, cert):
-                env["HTTPS_PROXY"] = env["https_proxy"] = address
-                env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
-                env["NODE_EXTRA_CA_CERTS"] = str(cert)
-                env["CLAUDE_CODE_GZIP_REQUEST_BODIES"] = "0"
+                cli.use_chat_proxy(env, address, cert)
                 print(f"claude-rc --run: {args.profile} on the gateway lane ({args.model}) in {args.directory}",
                       file=sys.stderr, flush=True)
                 run(env, alive=lambda: chat.poll() is None)

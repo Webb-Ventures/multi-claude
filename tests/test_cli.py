@@ -71,6 +71,22 @@ class CliTests(unittest.TestCase):
                          ["--", "--model", "gpt-5.6-terra"]):
                 self.assertNotIn("CLAUDE_CODE_SUBAGENT_MODEL", cli.account_environment(SETTINGS, args))
 
+    def test_git_skips_the_chat_proxy_and_keeps_existing_git_config(self):
+        env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": "Test"}
+        cli.use_chat_proxy(env, "http://rc:secret@127.0.0.1:9", "/test/api.pem")
+        self.assertEqual(env["HTTPS_PROXY"], "http://rc:secret@127.0.0.1:9")
+        self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_1"], env["GIT_CONFIG_VALUE_1"]),
+                         ("2", "http.proxy", ""))
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "user.name")
+        git = shutil.which("git")
+        if git:
+            seen = subprocess.run([git, "config", "--get-regexp", "^(http\\.proxy|user\\.name)$"],
+                                  env={"PATH": os.environ.get("PATH", ""), "HOME": tempfile.gettempdir(),
+                                       "GIT_CONFIG_NOSYSTEM": "1", **env},
+                                  capture_output=True, text=True, check=True).stdout.splitlines()
+            self.assertIn("user.name Test", seen)
+            self.assertIn("http.proxy ", [line if " " in line else line + " " for line in seen])
+
     def test_proxy_run_keeps_credentials_out_of_argv(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(cli.shutil, "which", return_value="/test/claude"), patch.object(cli.config, "load_config", return_value=SETTINGS), patch.object(cli.config.socket, "create_connection"), patch.object(cli.os, "chdir") as chdir, patch.object(cli, "run_via_proxy", return_value=3) as run:
             args = ["--print", "literal prompt", "--", "-C", "untouched"]
