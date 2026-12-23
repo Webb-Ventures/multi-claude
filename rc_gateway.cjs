@@ -80,7 +80,15 @@ function start({ key, cert, gateway }) {
   proxy.on('connect', (req, socket, head) => {
     socket.on('error', () => socket.destroy());
     if (req.headers['proxy-authorization'] !== auth) {
-      return socket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+      // git (curl anyauth) sends credentials only after a challenge that names a
+      // scheme, and retries on the same connection, so keep it open for the retry.
+      socket.write('HTTP/1.1 407 Proxy Authentication Required\r\n' +
+        'Proxy-Authenticate: Basic realm="multi-claude"\r\nContent-Length: 0\r\n\r\n');
+      if (socket.challenged) return socket.end();
+      socket.challenged = true;
+      if (head.length) socket.unshift(head);
+      proxy.emit('connection', socket);
+      return;
     }
     const connected = 'HTTP/1.1 200 Connection Established\r\n\r\n';
     if (req.url.toLowerCase() === api + ':443') {
