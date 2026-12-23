@@ -10,6 +10,9 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# The gateway lane runs the chat proxy, which needs Node.js and OpenSSL wherever they are installed.
+TOOLS = {name: shutil.which(name) for name in ("node", "openssl")}
+TOOL_DIRS = list(dict.fromkeys(str(Path(path).parent) for path in TOOLS.values() if path))
 TOKEN = "unit-test-credential-not-real"
 
 # A stand-in for `claude -p --input-format stream-json --output-format stream-json`.
@@ -109,7 +112,8 @@ class RunModeTests(unittest.TestCase):
         self.log = self.home / "fake.json"
         self.config = self.home / "config.json"
         self.env = {
-            "HOME": str(self.home), "PATH": f"{self.bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+            "HOME": str(self.home), "PATH": ":".join([str(self.bin), str(Path(sys.executable).parent),
+                                                      *TOOL_DIRS, "/usr/bin", "/bin"]),
             "MULTI_CLAUDE_CONFIG": str(self.config), "FAKE_LOG": str(self.log), "FAKE_PROMPT": str(self.prompt),
             "CLAUDE_CONFIG_DIR": "/wrong", "ANTHROPIC_BASE_URL": "https://gw.example",
             "ANTHROPIC_AUTH_TOKEN": TOKEN, "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "parent",
@@ -286,6 +290,7 @@ class RunModeTests(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
     @unittest.skipUnless(shutil.which("node") and shutil.which("openssl"), "needs Node.js and OpenSSL")
+    @unittest.skipUnless(all(TOOLS.values()), "needs Node.js and OpenSSL")
     def test_gateway_lane_routes_chat_through_the_private_proxy(self):
         import http.server
         import threading

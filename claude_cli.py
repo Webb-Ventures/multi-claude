@@ -143,6 +143,25 @@ def select_configured_gateway(settings):
                                   for url in settings["gateway_urls"]])
 
 
+def use_chat_proxy(env, address, cert):
+    """Point Claude at the chat proxy. git keeps its direct route and its own credentials."""
+    env["HTTPS_PROXY"] = env["https_proxy"] = address
+    env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+    env["NODE_EXTRA_CA_CERTS"] = str(cert)
+    # First-party Claude may gzip requests that an Anthropic-compatible gateway expects as JSON.
+    env["CLAUDE_CODE_GZIP_REQUEST_BODIES"] = "0"
+    # Tools inherit HTTPS_PROXY. An empty http.proxy makes git ignore it and connect directly,
+    # using its credential helper; a URL-specific http.<url>.proxy still wins. Appended after
+    # any GIT_CONFIG_* entries already set.
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        count = 0
+    env[f"GIT_CONFIG_KEY_{count}"] = "http.proxy"
+    env[f"GIT_CONFIG_VALUE_{count}"] = ""
+    env["GIT_CONFIG_COUNT"] = str(count + 1)
+
+
 def run_via_proxy(argv, env, gateway, notice=None):
     """Run Claude on its own account with only chat sent to the gateway, through a private proxy.
 
@@ -152,11 +171,7 @@ def run_via_proxy(argv, env, gateway, notice=None):
     for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         env.pop(name, None)
     with chat_proxy(gateway) as (proxy, address, cert):
-        env["HTTPS_PROXY"] = env["https_proxy"] = address
-        env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
-        env["NODE_EXTRA_CA_CERTS"] = str(cert)
-        # First-party Claude may gzip requests that an Anthropic-compatible gateway expects as JSON.
-        env["CLAUDE_CODE_GZIP_REQUEST_BODIES"] = "0"
+        use_chat_proxy(env, address, cert)
         if notice:
             print(notice, file=sys.stderr, flush=True)
         with subprocess.Popen(argv, env=env) as child:

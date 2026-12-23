@@ -12,6 +12,7 @@ Remote Control: through a configured forward proxy, or directly on the signed-in
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -805,9 +806,30 @@ def profile_account(config_dir):
         email = account.get("emailAddress") if isinstance(account, dict) else None
     except (OSError, ValueError, AttributeError):
         pass
-    # On macOS the sign-in lives in the Keychain, so it cannot be checked from files.
-    signed_in = None if IS_MACOS else (home / ".credentials.json").is_file()
+    signed_in = (home / ".credentials.json").is_file()
+    if not signed_in and IS_MACOS:
+        signed_in = keychain_sign_in(config_dir)
     return signed_in, email
+
+
+def keychain_sign_in(config_dir):
+    """Whether macOS has a stored Claude Code login for this config dir, or None if unknown.
+
+    Claude names the Keychain item after the config dir: "Claude Code-credentials" when
+    CLAUDE_CONFIG_DIR is unset, else that name plus "-" and the first 8 hex characters of the
+    SHA-256 of the path. Only the item's attributes are looked up, never its secret.
+    """
+    service = "Claude Code-credentials"
+    if config_dir:
+        service += "-" + hashlib.sha256(str(config_dir).encode()).hexdigest()[:8]
+    try:
+        found = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", service],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # 44 is errSecItemNotFound; anything else (a locked keychain, say) is unknown.
+    return True if found == 0 else False if found == 44 else None
 
 
 def running_remote_control(config_dir, directory):
