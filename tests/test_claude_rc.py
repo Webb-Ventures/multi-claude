@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -92,8 +93,30 @@ class ClaudeRcTests(unittest.TestCase):
             self.rc("nope")
         with self.assertRaisesRegex(ValueError, f"CLAUDE_CONFIG_DIR={self.unsigned} claude, then /login"):
             self.rc("unsigned")
-        with mock.patch.object(proxy, "IS_MACOS", True):  # Keychain sign-in cannot be checked.
-            self.assertEqual(self.rc("unsigned")[0][2]["CLAUDE_CONFIG_DIR"], str(self.unsigned))
+        # On macOS the login may be in the Keychain instead of a file.
+        with mock.patch.object(proxy, "IS_MACOS", True):
+            for found in (True, None):  # None: the Keychain could not be read, so do not block.
+                with mock.patch.object(proxy, "keychain_sign_in", return_value=found) as keychain:
+                    self.assertEqual(self.rc("unsigned")[0][2]["CLAUDE_CONFIG_DIR"], str(self.unsigned))
+                keychain.assert_called_with(self.unsigned)
+            with mock.patch.object(proxy, "keychain_sign_in", return_value=False), \
+                    self.assertRaisesRegex(ValueError, "is not signed in"):
+                self.rc("unsigned")
+
+    def test_keychain_item_is_named_after_the_config_dir_and_never_read(self):
+        for config_dir, service, code, expected in (
+                (None, "Claude Code-credentials", 0, True),
+                (Path("/Users/me/.claude-bts"), "Claude Code-credentials-"
+                 + hashlib.sha256(b"/Users/me/.claude-bts").hexdigest()[:8], 44, False),
+                (Path("/Users/me/.claude-wv"), None, 36, None)):
+            with mock.patch.object(proxy.subprocess, "run",
+                                   return_value=mock.Mock(returncode=code)) as run:
+                self.assertIs(proxy.keychain_sign_in(config_dir), expected)
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[:2], ["/usr/bin/security", "find-generic-password"])
+            self.assertFalse({"-w", "-g"} & set(argv))
+            if service:
+                self.assertEqual(argv[argv.index("-s") + 1], service)
 
     def test_gateway_config_is_optional_but_forward_proxy_is_honoured(self):
         self.assertFalse(self.source.exists())
