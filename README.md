@@ -3,11 +3,13 @@
 Small tools for running Claude Code through your own inference gateway and opening
 multiple Claude Desktop profiles on one Mac.
 
-- **`start-cc.sh`** launches the installed Claude Code CLI through a gateway or
-  starts Remote Control for a named account with `--rc=<account>`.
+- **`start-cc.sh`** launches the installed Claude Code CLI on its signed-in account
+  with chat sent to a gateway, or starts Remote Control for a named account with
+  `--rc=<account>`.
 - **`claude_code_proxy.py`** configures Desktop's **local Code sessions only** to use
   the gateway, while Desktop keeps its normal account interface and Chat/Cowork
-  routing. On Linux it starts the Claude Code CLI through the gateway and can keep
+  routing. On macOS both keep the claude.ai login, so Remote Control and artifacts
+  work (see [How traffic is routed](#how-traffic-is-routed)). On Linux it starts the Claude Code CLI through the gateway and can keep
   a **Remote Control** session running as a background systemd service.
 - **`claude-rc`** starts Remote Control in your terminal for one named Claude
   account: `claude-rc`, `claude-rc work`. `claude-rc --run` runs one unattended
@@ -48,12 +50,12 @@ subscription entitlements.
   groups are **not guaranteed to work**. Copy mode is not a separate macOS user or
   an independent Keychain/security boundary. Copy builds refuse known device-managed
   Claude preference files rather than changing the bundle identity around them.
-- The Desktop corporate-launcher hook deliberately withholds Desktop inference
-  credentials from the Code engine. The engine uses gateway authentication.
-  **First-party-authenticated engine services are not preserved by this route; the
-  native launcher disables fast mode.** Remote Control works only for sessions the
-  proxy can recognise from their arguments, and those sessions bypass the gateway
-  (see [Remote Control sessions](#remote-control-sessions)).
+- The Desktop corporate-launcher hook deliberately withholds Desktop's own sign-in
+  from the Code engine. Wrapped engines therefore use the **Claude Code login of
+  their config directory** (`~/.claude` for normal Desktop, the profile's Code
+  config for profile launchers). Sign it in with `claude auth login` (or
+  `CLAUDE_CONFIG_DIR=<dir> claude auth login`); without it, Desktop Code sessions
+  report that they are not logged in. The native launcher disables fast mode.
 - The normal Desktop model picker is unchanged. A gateway must accept/map the
   Claude model IDs and helper-model requests Desktop sends. Arbitrary models
   advertised by a gateway are not automatically added to Desktop's picker.
@@ -198,9 +200,21 @@ Configuration is parsed as JSON, never sourced as shell code.
 ./start-cc.sh --config /absolute/path/config.json mcp list
 ```
 
-The wrapper sets the gateway address/authentication in the child environment, not
-in command-line arguments or committed Claude settings. Claude flags and
-subcommands are otherwise forwarded. Use a model your gateway actually serves.
+Claude runs on its own signed-in account, and only chat requests go to the gateway,
+through a private local proxy (see [How traffic is routed](#how-traffic-is-routed)).
+Because the API base URL stays `api.anthropic.com`, account features keep working:
+Remote Control (`/remote-control`, `cc rc`), artifacts and the claude.ai login. The
+gateway token is given to the proxy over a pipe, never in command-line arguments,
+Claude's environment or committed settings. Claude flags and subcommands are
+forwarded unchanged. Use a model your gateway actually serves.
+
+The account must be signed in to Claude Code: run `claude auth login` once (for
+another config directory, `CLAUDE_CONFIG_DIR=<dir> claude auth login`). A gateway
+token alone is no longer enough. Inherited `ANTHROPIC_BASE_URL`,
+`ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` are removed so they cannot replace
+the account. With a non-Claude `--model` (for example `gpt-5.6-terra`), subagents
+default to the same model and tool search is turned off; set those variables
+yourself to override.
 
 Your existing `CLAUDE_CONFIG_DIR` is retained. To choose a particular directory for
 this standalone CLI wrapper, optionally add:
@@ -225,14 +239,15 @@ sessions. Chat uses the same configured CLIProxyAPI gateway as ordinary `cc`.
 
 Put `--rc=<account>` after any directory or `--config` options and before Claude
 options. Use `default` for `~/.claude`, or a name from `./claude-rc --list`.
-The wrapper still rejects bare `--rc`, `--remote-control`, and the `rc` and
-`remote-control` subcommands.
+Bare `--rc`, `--remote-control`, `rc` and `remote-control` are passed to Claude
+unchanged and use the current account.
 
 #### How traffic is routed
 
-[Claude Code disables Remote Control with a custom API base URL](https://code.claude.com/docs/en/remote-control#requirements).
-This launcher uses [Claude's HTTPS proxy settings](https://code.claude.com/docs/en/network-config)
-instead. This is an unofficial integration. Check your gateway logs for a
+[Claude Code disables Remote Control with a custom API base URL](https://code.claude.com/docs/en/remote-control#requirements),
+and treats the session as not signed in to claude.ai. `start-cc.sh` (every mode) and
+the macOS Desktop wrapper use [Claude's HTTPS proxy settings](https://code.claude.com/docs/en/network-config)
+instead, with one private proxy per session. This is an unofficial integration. Check your gateway logs for a
 `POST /v1/messages` when you send a test message from the selected account.
 
 - A private, authenticated loopback proxy handles HTTPS for this process and
@@ -245,8 +260,9 @@ instead. This is an unofficial integration. Check your gateway logs for a
   those requests. Gateway failures return an error without a direct retry.
 - Registration, session events, and other API requests continue to Anthropic
   with the selected account. Remote Control still syncs messages with Claude.
-- The gateway must be reachable at startup. This mode cannot be combined with
-  `remote_control.forward_proxy_url`. Avoid overriding the launcher's proxy or
+- The gateway must be reachable at startup. Node.js 18+ and OpenSSL must be on
+  `PATH` (for Desktop, on the `PATH` Desktop gives Code sessions). `--rc=<account>`
+  cannot be combined with `remote_control.forward_proxy_url`. Avoid overriding the launcher's proxy or
   certificate settings in Claude settings or hooks. Routing depends on the
   CLI honoring those settings and using the listed endpoints.
 
@@ -292,9 +308,19 @@ Consult your administrator if device policy already controls your installation.
 
 Open Claude normally, sign in, and start a **new Code → Local** session. Desktop
 launches its own selected Code executable through the wrapper; the wrapper never
-substitutes an unrelated `claude` version from `PATH`. Chat and Cowork are not
+substitutes an unrelated `claude` version from `PATH`. The engine keeps Desktop's
+`api.anthropic.com` base URL and signs in with its config directory's Claude Code
+login (see the limits above); only its chat requests go to the gateway, through a
+private per-session proxy, so Remote Control (including sessions started from the
+phone) and artifacts keep working. If Desktop selects a different API host, the
+wrapper falls back to setting the gateway as the base URL. Chat and Cowork are not
 routed by this hook. Desktop account switching does not switch the gateway key;
 inference continues to use your configured gateway.
+
+**Upgrading from a base-URL install:** quit all Claude instances, run `uninstall`
+with the script that made the installation (`install` refuses to replace another
+recorded installation), then `install` from this checkout. See also *Moving an
+existing installation* below.
 
 Check installed state:
 
@@ -596,7 +622,7 @@ which has been verified under systemd.)
 
 Claude Code allows Remote Control only when it talks to Anthropic's own API with a
 signed-in claude.ai account, and turns it off when `ANTHROPIC_BASE_URL` points at a
-gateway. So `run` (and the macOS Desktop wrapper) detect sessions started with
+gateway. So the Linux `run` command detects sessions started with
 `--rc`, `--remote-control`, or the `remote-control` / `rc` subcommand, and start
 them **without** the gateway URL and gateway key. A notice on stderr says where
 that session's inference goes:

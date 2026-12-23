@@ -1,4 +1,8 @@
-"""Launch Claude through the gateway or explicitly start Remote Control for a profile."""
+"""Launch Claude on its signed-in account with chat sent to the gateway, or start Remote Control for a profile.
+
+The gateway is reached through a private local HTTPS proxy, not ANTHROPIC_BASE_URL, so the
+claude.ai login stays usable: Remote Control, artifacts and other account features keep working.
+"""
 
 from contextlib import contextmanager
 import importlib.util
@@ -19,12 +23,6 @@ sys.modules[_spec.name] = config
 _spec.loader.exec_module(config)
 
 SUBCOMMANDS = set("agents auth auto-mode config doctor gateway help import install mcp plugin plugins project remote-control rc setup-token status ultrareview update upgrade".split())
-
-# Remote Control detection is shared with claude_code_proxy.py.
-_rc_spec = importlib.util.spec_from_file_location("multi_claude_rc", Path(__file__).with_name("multi_claude_rc.py"))
-_rc = importlib.util.module_from_spec(_rc_spec)
-_rc_spec.loader.exec_module(_rc)
-requests_remote_control = _rc.requests_remote_control
 
 
 def parse_args(argv):
@@ -55,21 +53,27 @@ def parse_args(argv):
     return path, directory, args
 
 
-def gateway_environment(gateway, settings):
+# Variables that would take inference or the login away from the signed-in account.
+# The gateway is reached only through the private proxy, never through these.
+ROUTING_ENV = (
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_PROFILE", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_AWS", "CLAUDE_CODE_USE_CLAUDE_PLATFORM_AWS",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+)
+CLAUDE_MODEL_ALIASES = ("default", "best", "opus", "sonnet", "haiku", "fable", "opusplan")
+
+
+def account_environment(settings, args=()):
+    """The environment for a CLI session on its signed-in account; chat reaches the gateway via the proxy."""
     env = os.environ.copy()
-    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_PROFILE",
-                "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-                "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-                "CLAUDE_CODE_USE_AWS", "CLAUDE_CODE_USE_CLAUDE_PLATFORM_AWS"):
+    for key in ROUTING_ENV:
         env.pop(key, None)
-    env.update(ANTHROPIC_BASE_URL=gateway.url, ANTHROPIC_AUTH_TOKEN=gateway.token)
-    exclusions = []
-    for value in (env.get("NO_PROXY", ""), env.get("no_proxy", ""), gateway.parsed.hostname):
-        for host in value.split(","):
-            if host.strip() and host.strip() not in exclusions:
-                exclusions.append(host.strip())
-    env["NO_PROXY"] = env["no_proxy"] = ",".join(exclusions)
+    for key in list(env):
+        if key.startswith("MULTI_CLAUDE_GATEWAY"):
+            env.pop(key)
     if "cli_config_dir" in settings:
         directory = settings["cli_config_dir"]
         if not isinstance(directory, str) or not directory.strip() or any(ord(c) < 32 for c in directory):
@@ -78,7 +82,25 @@ def gateway_environment(gateway, settings):
     for key, value in (("API_TIMEOUT_MS", "600000"), ("MCP_TIMEOUT", "30000"),
                        ("MCP_TOOL_TIMEOUT", "600000"), ("BASH_MAX_TIMEOUT_MS", "600000")):
         env.setdefault(key, value)
+    model = requested_model(args) or env.get("ANTHROPIC_MODEL", "")
+    if model and not model.startswith("claude-") and model.split("[")[0] not in CLAUDE_MODEL_ALIASES:
+        # A non-Claude gateway model: keep subagents on it and avoid Claude-only tool features.
+        for key, value in (("CLAUDE_CODE_SUBAGENT_MODEL", model), ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "1"),
+                           ("CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY", "3"), ("ENABLE_TOOL_SEARCH", "false")):
+            env.setdefault(key, value)
     return env
+
+
+def requested_model(args):
+    """The --model value given before any "--", else None."""
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg.startswith("--model="):
+            return arg[len("--model="):]
+        if arg == "--model" and index + 1 < len(args):
+            return args[index + 1]
+    return None
 
 
 @contextmanager
@@ -114,48 +136,66 @@ def chat_proxy(gateway):
                 proxy.terminate()
 
 
-def run_gateway_rc(argv, env, settings):
-    """Keep the selected profile on the RC server and route its chat over a private proxy."""
+def select_configured_gateway(settings):
     if not settings.get("gateway_urls"):
-        raise ValueError("Remote Control requires a gateway.")
-    if settings.get("remote_control", {}).get("forward_proxy_url"):
-        print("multi-claude: --rc=<account> cannot chain remote_control.forward_proxy_url.", file=sys.stderr)
-        return 1
-    gateway = config.select_gateway([config.Gateway(url, settings["gateway_token"])
-                                     for url in settings["gateway_urls"]])
-    for name in list(env):
-        if name.startswith("MULTI_CLAUDE_GATEWAY") or name in (
-            "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "ANTHROPIC_UNIX_SOCKET",
-        ):
-            env.pop(name)
+        raise ValueError("No gateway is configured.")
+    return config.select_gateway([config.Gateway(url, settings["gateway_token"])
+                                  for url in settings["gateway_urls"]])
+
+
+def run_via_proxy(argv, env, gateway, notice=None):
+    """Run Claude on its own account with only chat sent to the gateway, through a private proxy.
+
+    The base URL stays api.anthropic.com, so the login, Remote Control and artifacts keep
+    working. Returns Claude's exit status; the proxy stops with it.
+    """
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        env.pop(name, None)
     with chat_proxy(gateway) as (proxy, address, cert):
         env["HTTPS_PROXY"] = env["https_proxy"] = address
         env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
         env["NODE_EXTRA_CA_CERTS"] = str(cert)
         # First-party Claude may gzip requests that an Anthropic-compatible gateway expects as JSON.
         env["CLAUDE_CODE_GZIP_REQUEST_BODIES"] = "0"
-        print("multi-claude: chat via the configured gateway, Remote Control via Claude.", file=sys.stderr)
-        with subprocess.Popen(argv, env=env) as server:
+        if notice:
+            print(notice, file=sys.stderr, flush=True)
+        with subprocess.Popen(argv, env=env) as child:
             def forward(signum, frame):
-                server.send_signal(signum)
+                child.send_signal(signum)
 
             handlers = {sig: signal.signal(sig, forward) for sig in (signal.SIGHUP, signal.SIGTERM)}
             try:
                 while proxy.poll() is None:
                     try:
-                        return server.wait(timeout=1)
+                        code = child.wait(timeout=1)
+                        return 128 - code if code < 0 else code
                     except subprocess.TimeoutExpired:
                         continue
                     except KeyboardInterrupt:
                         # The terminal sends Ctrl+C to Claude as well.
                         continue
-                print("multi-claude: chat proxy stopped. Stopping Remote Control.", file=sys.stderr)
-                server.terminate()
+                print("multi-claude: chat proxy stopped. Stopping Claude.", file=sys.stderr)
+                child.terminate()
                 return 1
             finally:
                 for sig, handler in handlers.items():
                     signal.signal(sig, handler)
+
+
+def run_gateway_rc(argv, env, settings):
+    """Keep the selected profile on the RC server and route its chat over a private proxy."""
+    if settings.get("remote_control", {}).get("forward_proxy_url"):
+        print("multi-claude: --rc=<account> cannot chain remote_control.forward_proxy_url.", file=sys.stderr)
+        return 1
+    gateway = select_configured_gateway(settings)
+    for name in list(env):
+        if name.startswith("MULTI_CLAUDE_GATEWAY") or name in (
+            "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_PROFILE", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "ANTHROPIC_UNIX_SOCKET",
+        ):
+            env.pop(name)
+    return run_via_proxy(argv, env, gateway,
+                         "multi-claude: chat via the configured gateway, Remote Control via Claude.")
 
 
 def launch_remote_control(profile, options, path, directory):
@@ -183,23 +223,20 @@ def main(argv=None):
         path, directory, args = parse_args(sys.argv[1:] if argv is None else argv)
         if args and args[0].startswith("--rc="):
             return launch_remote_control(args[0][len("--rc="):], args[1:], path, directory)
-        if requests_remote_control(args):
-            print("multi-claude: gateway routing disables RC. Use --rc=<account> before Claude options "
-                  "to start Remote Control on that subscription.", file=sys.stderr)
-            return 1
         executable = shutil.which("claude")
         if executable is None:
             raise ValueError("Claude CLI was not found on PATH.")
         executable = os.path.abspath(executable)
         settings = config.load_config(path)
-        gateway = config.select_gateway([config.Gateway(url, settings["gateway_token"]) for url in settings["gateway_urls"]])
-        env = gateway_environment(gateway, settings)
+        gateway = select_configured_gateway(settings)
+        env = account_environment(settings, args)
         if directory is not None:
             os.chdir(Path(directory).expanduser())
-        os.execvpe(executable, [executable, *args], env)
+        return run_via_proxy([executable, *args], env, gateway)
     except (OSError, ValueError):
         # Never print external exceptions: paths, socket errors, and argv can contain secrets.
-        print("multi-claude: launch refused; check configuration, gateway reachability, directory, and Claude installation.", file=sys.stderr)
+        print("multi-claude: launch refused; check configuration, gateway reachability, directory, "
+              "Claude, Node.js and OpenSSL.", file=sys.stderr)
         return 1
 
 

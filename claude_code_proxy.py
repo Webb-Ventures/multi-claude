@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Route Claude Code through a gateway: Desktop's local Code sessions on macOS, the CLI on Linux.
 
-Remote Control sessions are detected and run without the gateway base URL, which
-Claude Code requires for Remote Control: through a configured forward proxy, or
-directly on the signed-in account with a notice.
+Desktop sessions stay first-party: a private per-session HTTPS proxy sends only chat requests
+to the gateway, so the claude.ai login, Remote Control and artifacts keep working.
+
+The Linux `run` command sets the gateway as the base URL. Remote Control sessions it
+starts are detected and run without the gateway base URL, which Claude Code requires for
+Remote Control: through a configured forward proxy, or directly on the signed-in account.
 """
 
 import argparse
@@ -246,6 +249,41 @@ def wrapper_command(source):
     ])
 
 
+FIRST_PARTY_HOST = "api.anthropic.com"
+
+
+def load_cli():
+    spec = importlib.util.spec_from_file_location("claude_cli", HERE / "claude_cli.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    return cli
+
+
+def desktop_environment(parent):
+    """Desktop's own engine environment, kept first-party; only the gateway proxy is added later.
+
+    Desktop withholds its sign-in from a wrapped engine. When the variable it names for that
+    sign-in is absent, the host-managed markers are dropped so the engine uses the Claude Code
+    login of its own config directory instead of refusing to sign in.
+    """
+    env = parent.copy()
+    # Not CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: it turns off feature-flag fetching, which
+    # leaves auto mode with no classifier fallback.
+    env.pop("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", None)
+    env["DISABLE_AUTOUPDATER"] = "1"
+    env["DISABLE_ERROR_REPORTING"] = "1"
+    auth = env.get("CLAUDE_CODE_HOST_AUTH_ENV_VAR")
+    if auth and not env.get(auth):
+        env.pop("CLAUDE_CODE_HOST_AUTH_ENV_VAR")
+        env.pop("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", None)
+    return env
+
+
+def first_party(parent):
+    url = parent.get("ANTHROPIC_BASE_URL")
+    return not url or urllib.parse.urlsplit(url).hostname == FIRST_PARTY_HOST
+
+
 def execute_engine(command, source):
     if command and command[0] == "--":
         command = command[1:]
@@ -254,12 +292,15 @@ def execute_engine(command, source):
     executable = Path(command[0])
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError("Desktop's selected Claude Code executable is unavailable")
-    # Desktop sets the Code session's own config directory; keep it for Remote Control too.
-    env, notice = launch_environment(command[1:], load_config(source), os.environ, use_config_dir=False)
-    if notice:
-        print(notice, file=sys.stderr, flush=True)
+    settings = load_config(source)
+    gateway = select_gateway([Gateway(url, settings["gateway_token"]) for url in settings["gateway_urls"]])
     # The app checks the exact bundled engine version; never resolve a PATH-based claude.
-    os.execve(str(executable), command, env)
+    if not first_party(os.environ):
+        # Desktop chose another API host; the proxy only stands in for Anthropic's, so keep the base-URL route.
+        return os.execve(str(executable), command, engine_environment(os.environ, gateway))
+    # Keep the engine first-party so its claude.ai login, Remote Control and artifacts work;
+    # only chat requests go to the gateway, through a private proxy for this session.
+    return load_cli().run_via_proxy(command, desktop_environment(os.environ), gateway)
 
 
 def read_object(path, default=None):
@@ -914,7 +955,7 @@ def main(argv=None):
         load_gateways(args.source)
         print(wrapper_command(args.source))
     elif args.action == "exec":
-        execute_engine(args.engine, args.source)
+        return execute_engine(args.engine, args.source)
     else:
         if args.action == "check" and IS_MACOS:
             version, _ = check_app(args.app)
