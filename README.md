@@ -163,7 +163,7 @@ To keep the key out of the config file, point `gateway_token_file` at a file you
 already keep secrets in, at any absolute path or a path starting with `~`. The
 file is read as plain text and never sourced or run. On its own, the whole file is
 the key. Add `gateway_token_key` when the file holds `KEY=value` lines, such as a
-`.env` file; the first line for that key is used, and an `export ` prefix or
+`.env` file; as when the file is sourced, the last line for that key wins, and an `export ` prefix or
 surrounding quotes are allowed:
 
 ```json
@@ -176,13 +176,52 @@ surrounding quotes are allowed:
 }
 ```
 
-Set either `gateway_token` or `gateway_token_file`, not both. Keep the token file
-private (`chmod 600`).
+To read the key from more than one place, list them in `gateway_token_sources`.
+They are tried in order and the first one that has the key wins. An entry is
+either a file, as above, or a KV v2 secret in OpenBao (or Vault). This setup
+reads a local file first, which works offline, and asks OpenBao when the file is
+missing or doesn't have the key:
+
+```json
+{
+  "gateway_urls": [
+    "http://localhost:8317/"
+  ],
+  "gateway_token_sources": [
+    {"file": "~/.config/multi-claude/secrets.env", "key": "GATEWAY_TOKEN"},
+    {"openbao": {"address": "https://openbao.example.com", "mount": "secret", "secret": "multi-claude/gateway"}}
+  ]
+}
+```
+
+An OpenBao entry reads the `value` field of `<mount>/<secret>`, the same as
+`bao kv get -mount=secret -field=value multi-claude/gateway`; set `field` to read
+another one. `BAO_ADDR` (or `VAULT_ADDR`) overrides `address`, and supplies it
+when the entry leaves it out. It logs in one of two ways:
+
+- **Your own login** (the default): `BAO_TOKEN`, then `VAULT_TOKEN`, then the file
+  `bao login` saves (`~/.vault-token`, or name another with `token_file`).
+  Desktop sessions don't see your shell's variables, so run
+  `bao login -method=oidc` (or whichever method your server uses) and the saved
+  token is read.
+- **An AppRole**, for an unattended machine: add
+  `"approle": {"file": "~/.config/multi-claude/secrets.env", "role_id_key": "ROLE_ID", "secret_id_key": "SECRET_ID"}`
+  (and `"path"` if AppRole isn't mounted at `approle`). The role ID and secret
+  ID are read from that `KEY=value` file and exchanged for a token at
+  `auth/approle/login`.
+
+Requests go straight to OpenBao, never through a proxy and never following a
+redirect. Each source is read when a session starts. If none works, the error
+lists why each one failed, without showing any values.
+
+Set only one of `gateway_token`, `gateway_token_file` and
+`gateway_token_sources`. Keep token files private (`chmod 600`).
 
 `MULTI_CLAUDE_GATEWAY_URL` and `MULTI_CLAUDE_GATEWAY_TOKEN` override their JSON
 values. `MULTI_CLAUDE_GATEWAY_TOKEN_FILE` and `MULTI_CLAUDE_GATEWAY_TOKEN_KEY` set
 the token file and key the same way; `MULTI_CLAUDE_GATEWAY_TOKEN` wins over a token
-file from either place. Environment-only configuration works for terminal use, but an installed
+file from either place, and either one replaces `gateway_token_sources`.
+Environment-only configuration works for terminal use, but an installed
 Desktop launcher should use a persistent private JSON file. Do not put credentials
 in command-line arguments.
 
