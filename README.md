@@ -8,9 +8,12 @@ multiple Claude Desktop profiles on one Mac.
   `--rc=<account>`.
 - **`claude_code_proxy.py`** configures Desktop's **local Code sessions only** to use
   the gateway, while Desktop keeps its normal account interface and Chat/Cowork
-  routing. On macOS both keep the claude.ai login, so Remote Control and artifacts
-  work (see [How traffic is routed](#how-traffic-is-routed)). On Linux it starts the Claude Code CLI through the gateway and can keep
-  a **Remote Control** session running as a background systemd service.
+  routing. Both keep the claude.ai login (see
+  [How traffic is routed](#how-traffic-is-routed)), but Desktop **refuses Remote
+  Control** in sessions this hook starts; see
+  [Remote Control in Desktop](#remote-control-in-desktop). On Linux it starts the
+  Claude Code CLI through the gateway and can keep a **Remote Control** session
+  running as a background systemd service.
 - **`claude-rc`** starts Remote Control in your terminal for one named Claude
   account: `claude-rc`, `claude-rc work`. `claude-rc --run` runs one unattended
   session from a prompt file, with Remote Control on, and reports its outcome in a
@@ -56,6 +59,8 @@ subscription entitlements.
   config for profile launchers). Sign it in with `claude auth login` (or
   `CLAUDE_CONFIG_DIR=<dir> claude auth login`); without it, Desktop Code sessions
   report that they are not logged in. The native launcher disables fast mode.
+- Desktop does not allow Remote Control in sessions started by that hook. To use
+  it, route Desktop [without the launcher](#remote-control-in-desktop).
 - The normal Desktop model picker is unchanged. A gateway must accept/map the
   Claude model IDs and helper-model requests Desktop sends. Arbitrary models
   advertised by a gateway are not automatically added to Desktop's picker.
@@ -311,8 +316,8 @@ launches its own selected Code executable through the wrapper; the wrapper never
 substitutes an unrelated `claude` version from `PATH`. The engine keeps Desktop's
 `api.anthropic.com` base URL and signs in with its config directory's Claude Code
 login (see the limits above); only its chat requests go to the gateway, through a
-private per-session proxy, so Remote Control (including sessions started from the
-phone) and artifacts keep working. If Desktop selects a different API host, the
+private per-session proxy, so artifacts keep working. Remote Control does not (see
+[below](#remote-control-in-desktop)). If Desktop selects a different API host, the
 wrapper falls back to setting the gateway as the base URL. Chat and Cowork are not
 routed by this hook. Desktop account switching does not switch the gateway key;
 inference continues to use your configured gateway.
@@ -349,6 +354,47 @@ even if the configuration-library metadata was not created yet.
 location before installing from a new checkout. Do not delete or move an installed
 checkout, interpreter, or private config file while its launcher still refers to
 those paths. Merely copying this repository does not replace an existing launcher.
+
+### Remote Control in Desktop
+
+Desktop refuses Remote Control in any Code session started through
+`processWrapper`, whatever the wrapper does, with this message:
+
+> Remote control isn't available in sessions that your organization's launcher
+> starts.
+
+To have both Remote Control and gateway chat, do not install the launcher. Point
+Claude Code at a forward proxy that is always running instead. **This repository
+does not include that proxy**: the one it starts lasts for a single session. Yours
+must listen on loopback, send `POST /v1/messages*` for `api.anthropic.com` to your
+gateway with the gateway key, and pass everything else to Anthropic unchanged.
+
+1. Add the proxy to `env` in `settings.json` in **every** Claude Code config
+   directory Desktop uses (`~/.claude`, and each profile's own Code config):
+
+   ```json
+   {
+     "env": {
+       "HTTPS_PROXY": "http://127.0.0.1:9801",
+       "NO_PROXY": "localhost,127.0.0.1,::1",
+       "NODE_EXTRA_CA_CERTS": "/absolute/path/to/your-proxy-ca.pem",
+       "CLAUDE_CODE_GZIP_REQUEST_BODIES": "0"
+     }
+   }
+   ```
+
+2. If the launcher is installed, quit all Claude instances and run
+   `python3 -I claude_code_proxy.py uninstall`. The launcher is machine-wide, so a
+   profile without the settings above then sends its chat **directly to Anthropic**.
+3. Start a **new** local Code session, turn on Remote Control, and check your proxy
+   or gateway log for its `POST /v1/messages`. A session the launcher started keeps
+   refusing Remote Control.
+
+These settings also apply to `claude` in a terminal with the same config directory.
+If the proxy is not running, those sessions cannot reach Claude.
+
+Checked with Desktop 20.10192.0 on 2026-12-30: Remote Control connected in a new
+session and its chat went to the gateway.
 
 ## 3b. Linux servers: the CLI and a background Remote Control session
 
@@ -843,6 +889,9 @@ accounts, or purge history.
 - **Desktop still uses a different launcher:** check `status`, then check the
   machine-managed settings. Uninstall an older installation with its original
   script instead of overwriting managed policy manually.
+- **Remote Control "isn't available in sessions that your organization's launcher
+  starts":** expected with the Desktop launcher installed. See
+  [Remote Control in Desktop](#remote-control-in-desktop).
 - **A named launcher shows Claude's usual Dock icon/name:** expected in default
   launcher mode. For a distinct running icon/name, quit that profile and use
   `set-icon "NAME" --mode copy`, accepting the signing/auth/update limits above.
